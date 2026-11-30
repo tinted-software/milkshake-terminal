@@ -177,7 +177,6 @@ mod platform {
         LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
         STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
-    use windows_sys::Win32::System::WindowsProgramming::INFINITE;
 
     pub struct PlatformPty {
         hpc: HPCON,
@@ -190,10 +189,10 @@ mod platform {
     impl PlatformPty {
         pub fn new(size: GridSize) -> io::Result<Self> {
             unsafe {
-                let mut app_to_pty_read: HANDLE = 0;
-                let mut app_to_pty_write: HANDLE = 0;
-                let mut pty_to_app_read: HANDLE = 0;
-                let mut pty_to_app_write: HANDLE = 0;
+                let mut app_to_pty_read: HANDLE = ptr::null_mut();
+                let mut app_to_pty_write: HANDLE = ptr::null_mut();
+                let mut pty_to_app_read: HANDLE = ptr::null_mut();
+                let mut pty_to_app_write: HANDLE = ptr::null_mut();
 
                 let security = SECURITY_ATTRIBUTES {
                     nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -261,7 +260,7 @@ mod platform {
                     attr_list,
                     0,
                     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                    &self.hpc as *const _ as *const c_void,
+                    self.hpc as *const c_void,
                     size_of::<HPCON>(),
                     ptr::null_mut(),
                     ptr::null(),
@@ -343,26 +342,29 @@ mod platform {
                 if self.hpc != 0 {
                     ClosePseudoConsole(self.hpc);
                 }
-                let _ = INFINITE;
             }
         }
     }
 
     fn environment_block(command: &Command) -> Vec<u16> {
-        let mut merged: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        let mut merged: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
+        for (k, v) in std::env::vars_os() {
+            merged.insert(k.to_string_lossy().to_ascii_uppercase(), (k, v));
+        }
         for (key, val) in command.get_envs() {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
             match val {
                 Some(v) => {
-                    merged.insert(key.to_os_string(), v.to_os_string());
+                    merged.insert(upper, (key.to_os_string(), v.to_os_string()));
                 }
                 None => {
-                    merged.remove(key);
+                    merged.remove(&upper);
                 }
             }
         }
 
         let mut block = Vec::new();
-        for (k, v) in merged {
+        for (_, (k, v)) in merged {
             block.extend(k.encode_wide());
             block.push(b'=' as u16);
             block.extend(v.encode_wide());
