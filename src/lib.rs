@@ -12,8 +12,8 @@ use crate::text::{FontAtlas, SDFTextRenderer, TextVertex, generate_atlas};
 use crate::theme::{Rgba, Theme};
 use crate::ui_rect::{
     Rect, UiRectRenderer, UiRectVertex, draw_icon_arrow_down, draw_icon_close, draw_icon_copy,
-    draw_icon_file, draw_icon_plus, draw_icon_sparkle, draw_icon_terminal, push_rect,
-    push_rounded_rect,
+    draw_icon_file, draw_icon_gear, draw_icon_plus, draw_icon_search, draw_icon_sparkle,
+    draw_icon_terminal, push_rect, push_rounded_rect,
 };
 use crate::vte::MouseMode;
 use std::io;
@@ -56,18 +56,119 @@ const PADDING_Y_LOGICAL: f32 = 14.0;
 const BLOCK_GAP_LOGICAL: f32 = 18.0;
 const TOAST_DURATION: Duration = Duration::from_millis(2200);
 
+const MIN_ZOOM: f32 = 0.25;
+const MAX_ZOOM: f32 = 3.0;
+const ZOOM_STEP: f32 = 1.1;
+const BLOOM_LEVELS: [f32; 3] = [0.12, 0.25, 0.45];
+const BLOOM_LEVEL_LABELS: [&str; 3] = ["Low", "Medium", "High"];
+const TRANSPARENCY_LEVELS: [f32; 5] = [0.70, 0.85, 0.92, 0.96, 0.99];
+
+const SETTINGS_WIDTH_LOGICAL: f32 = 860.0;
+const SETTINGS_HEIGHT_LOGICAL: f32 = 560.0;
+const SETTINGS_SIDEBAR_W_LOGICAL: f32 = 200.0;
+const SETTINGS_ROW_H_LOGICAL: f32 = 58.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsCategory {
+    General,
+    Appearance,
+    Terminal,
+}
+
+impl SettingsCategory {
+    const ALL: [SettingsCategory; 3] = [
+        SettingsCategory::General,
+        SettingsCategory::Appearance,
+        SettingsCategory::Terminal,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            SettingsCategory::General => "General",
+            SettingsCategory::Appearance => "Appearance",
+            SettingsCategory::Terminal => "Terminal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsRow {
+    MarkdownAutoPreview,
+    Bloom,
+    BloomIntensity(u8),
+    Transparency,
+    TransparencyOpacity(u8),
+    Zoom,
+}
+
+struct SettingsRowSpec {
+    section: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    row: SettingsRow,
+}
+
+fn category_rows(category: SettingsCategory) -> &'static [SettingsRowSpec] {
+    match category {
+        SettingsCategory::General => &[SettingsRowSpec {
+            section: "Interface",
+            title: "Markdown auto-preview",
+            desc: "Render command output that looks like Markdown as rich text.",
+            row: SettingsRow::MarkdownAutoPreview,
+        }],
+        SettingsCategory::Appearance => &[
+            SettingsRowSpec {
+                section: "Effects",
+                title: "Bloom glow",
+                desc: "Draw a soft glow around bright text and UI accents.",
+                row: SettingsRow::Bloom,
+            },
+            SettingsRowSpec {
+                section: "Effects",
+                title: "Bloom intensity",
+                desc: "How strongly bright content blooms.",
+                row: SettingsRow::BloomIntensity(0),
+            },
+            SettingsRowSpec {
+                section: "Window",
+                title: "Window transparency",
+                desc: "Let the desktop show through the terminal background.",
+                row: SettingsRow::Transparency,
+            },
+            SettingsRowSpec {
+                section: "Window",
+                title: "Background opacity",
+                desc: "How see-through the window background is.",
+                row: SettingsRow::TransparencyOpacity(0),
+            },
+        ],
+        SettingsCategory::Terminal => &[SettingsRowSpec {
+            section: "Display",
+            title: "Zoom",
+            desc: "Font and cell size. Also Ctrl+scroll wheel or Ctrl +/-.",
+            row: SettingsRow::Zoom,
+        }],
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum HitAction {
     SwitchTab(usize),
     CloseTab(usize),
     NewTab,
-    ToggleAutoMarkdown,
-    ToggleBloom,
     ClearActiveTab,
     BlockSetMode { block_id: u64, mode: BlockViewMode },
     BlockCopy { block_id: u64 },
     ScrollToBottom,
     ScrollbarTrack,
+    ToggleSettings,
+    CloseSettings,
+    SelectSettingsCategory(SettingsCategory),
+    SettingsToggle(SettingsRow),
+    SetBloomIntensity(u8),
+    SetTransparencyOpacity(u8),
+    SettingsZoomStep(i32),
+    SettingsZoomReset,
 }
 
 #[derive(Clone, Debug)]
@@ -98,8 +199,11 @@ struct WindowState {
     viewport_text_renderer: SDFTextRenderer,
     overlay_rect_renderer: UiRectRenderer,
     overlay_text_renderer: SDFTextRenderer,
+    settings_rect_renderer: UiRectRenderer,
+    settings_text_renderer: SDFTextRenderer,
 
     scale_factor: f64,
+    font_scale: f32,
     config: Config,
     bloom_renderer: BloomRenderer,
     main_scene_texture: Option<wgpu::Texture>,
@@ -117,6 +221,15 @@ struct WindowState {
     is_mouse_down: bool,
     dragging_scrollbar: bool,
     last_max_scroll: f32,
+
+    settings_open: bool,
+    settings_category: SettingsCategory,
+    settings_scroll: f32,
+    settings_search: String,
+    settings_content_h: f32,
+    settings_viewport_h: f32,
+    settings_dialog_rect: Rect,
+    settings_content_scissor: Option<(u32, u32, u32, u32)>,
 
     toast: Option<Toast>,
     #[cfg(not(target_os = "android"))]
@@ -207,6 +320,8 @@ impl WindowState {
         let viewport_text_renderer = SDFTextRenderer::new(&device, format);
         let overlay_rect_renderer = UiRectRenderer::new(&device, format);
         let overlay_text_renderer = SDFTextRenderer::new(&device, format);
+        let settings_rect_renderer = UiRectRenderer::new(&device, format);
+        let settings_text_renderer = SDFTextRenderer::new(&device, format);
         let bloom_renderer = BloomRenderer::new(&device, format);
 
         let (main_scene_texture, main_scene_view) = if config.bloom.enabled {
@@ -255,7 +370,10 @@ impl WindowState {
             viewport_text_renderer,
             overlay_rect_renderer,
             overlay_text_renderer,
+            settings_rect_renderer,
+            settings_text_renderer,
             scale_factor,
+            font_scale: 1.0,
             config,
             bloom_renderer,
             main_scene_texture,
@@ -271,6 +389,14 @@ impl WindowState {
             is_mouse_down: false,
             dragging_scrollbar: false,
             last_max_scroll: 0.0,
+            settings_open: false,
+            settings_category: SettingsCategory::General,
+            settings_scroll: 0.0,
+            settings_search: String::new(),
+            settings_content_h: 0.0,
+            settings_viewport_h: 1.0,
+            settings_dialog_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            settings_content_scissor: None,
             toast: None,
             #[cfg(not(target_os = "android"))]
             clipboard: arboard::Clipboard::new().ok(),
@@ -305,8 +431,105 @@ impl WindowState {
         grid_from_surface(
             self.surface_config.width,
             self.surface_config.height,
-            self.scale_factor,
+            self.effective_scale(),
         )
+    }
+
+    fn effective_scale(&self) -> f64 {
+        (self.scale_factor.max(1.0) as f32 * self.font_scale) as f64
+    }
+
+    fn adjust_zoom(&mut self, factor: f32) {
+        self.set_zoom((self.font_scale * factor).clamp(MIN_ZOOM, MAX_ZOOM));
+    }
+
+    fn reset_zoom(&mut self) {
+        self.set_zoom(1.0);
+    }
+
+    fn set_zoom(&mut self, zoom: f32) {
+        if (self.font_scale - zoom).abs() < 0.001 {
+            return;
+        }
+        self.font_scale = zoom;
+        let grid = self.current_grid();
+        for tab in &mut self.tabs {
+            tab.resize(grid);
+        }
+        self.show_toast(format!("Zoom {}%", (zoom * 100.0).round() as i32));
+    }
+
+    fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.settings_scroll = 0.0;
+            self.settings_search.clear();
+        }
+    }
+
+    fn set_bloom_enabled(&mut self, on: bool) {
+        self.config.bloom.enabled = on;
+        if on {
+            let (tex, view) = Self::create_scene_texture(
+                &self.device,
+                self.surface_config.format,
+                self.surface_config.width,
+                self.surface_config.height,
+            );
+            self.main_scene_texture = tex;
+            self.main_scene_view = view;
+        } else {
+            self.main_scene_texture = None;
+            self.main_scene_view = None;
+        }
+        self.config.save();
+        self.show_toast(if on {
+            "Bloom glow enabled"
+        } else {
+            "Bloom glow disabled"
+        });
+    }
+
+    fn set_markdown_auto_preview(&mut self, on: bool) {
+        self.config.markdown.auto_preview = on;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            for block in &mut tab.blocks {
+                if block.markdown.is_some() {
+                    block.view_mode = if on {
+                        BlockViewMode::Native
+                    } else {
+                        BlockViewMode::Raw
+                    };
+                }
+            }
+        }
+        self.config.save();
+        self.show_toast(if on {
+            "Auto Markdown preview enabled"
+        } else {
+            "Auto Markdown preview disabled"
+        });
+    }
+
+    fn set_transparency_enabled(&mut self, on: bool) {
+        self.config.transparency.enabled = on;
+        #[cfg(target_os = "macos")]
+        if on {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = self.window.window_handle()
+                && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+            {
+                unsafe {
+                    macos_transparency::make_window_transparent(appkit.ns_view.as_ptr());
+                }
+            }
+        }
+        self.config.save();
+        self.show_toast(if on {
+            "Window transparency enabled"
+        } else {
+            "Window transparency disabled"
+        });
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -432,6 +655,58 @@ impl WindowState {
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
         let meta_key = self.modifiers.meta_key();
+
+        // Settings dialog is modal: it captures the keyboard
+        if self.settings_open {
+            if (ctrl || meta_key)
+                && let Key::Character(c) = &event.logical_key
+                && c.to_ascii_lowercase().as_str() == ","
+            {
+                self.toggle_settings();
+                return;
+            }
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                self.toggle_settings();
+                return;
+            }
+            if !ctrl && !meta_key {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Backspace) => {
+                        self.settings_search.pop();
+                    }
+                    Key::Character(c) => {
+                        self.settings_search.push_str(c);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+
+        // Settings + zoom shortcuts: Ctrl+, / Ctrl +/- / Ctrl+0 (or Cmd on macOS)
+        if (ctrl || meta_key)
+            && let Key::Character(c) = &event.logical_key
+        {
+            match c.to_ascii_lowercase().as_str() {
+                "," => {
+                    self.toggle_settings();
+                    return;
+                }
+                "=" | "+" => {
+                    self.adjust_zoom(ZOOM_STEP);
+                    return;
+                }
+                "-" | "_" => {
+                    self.adjust_zoom(1.0 / ZOOM_STEP);
+                    return;
+                }
+                "0" => {
+                    self.reset_zoom();
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         // Tab & UI shortcuts
         if ((ctrl && shift) || meta_key)
@@ -562,11 +837,37 @@ impl WindowState {
 
     fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
         let scale = self.scale_factor.max(1.0) as f32;
+
+        if self.settings_open {
+            let wheel_dy = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y * 40.0 * scale,
+                MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+            };
+            let max_scroll = (self.settings_content_h - self.settings_viewport_h).max(0.0);
+            self.settings_scroll = (self.settings_scroll - wheel_dy).clamp(0.0, max_scroll);
+            return;
+        }
+
+        // Ctrl+wheel zooms the terminal instead of scrolling
+        if self.modifiers.control_key() || self.modifiers.meta_key() {
+            let dir = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y,
+                MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+            };
+            if dir > 0.0 {
+                self.adjust_zoom(ZOOM_STEP);
+            } else if dir < 0.0 {
+                self.adjust_zoom(1.0 / ZOOM_STEP);
+            }
+            return;
+        }
+
         let top_bar_h = TOP_BAR_HEIGHT_LOGICAL * scale;
         if self.last_mouse_pos_px.1 < top_bar_h {
             return;
         }
 
+        let (_, cell_height, _) = scaled_metrics(self.effective_scale());
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
@@ -593,7 +894,6 @@ impl WindowState {
             return;
         }
 
-        let (_, cell_height, _) = scaled_metrics(self.scale_factor);
         let dy = match delta {
             MouseScrollDelta::LineDelta(_, y) => y * cell_height * 3.0,
             MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
@@ -634,13 +934,14 @@ impl WindowState {
 
         let scale = self.scale_factor.max(1.0) as f32;
         let top_bar_h = TOP_BAR_HEIGHT_LOGICAL * scale;
-        let (cell_width, cell_height, _) = scaled_metrics(self.scale_factor);
+        let (cell_width, cell_height, _) = scaled_metrics(self.effective_scale());
         let gx = ((px - PADDING_X_LOGICAL * scale).max(0.0) / cell_width).floor() as u32;
         let gy = ((py - top_bar_h).max(0.0) / cell_height).floor() as u32;
         self.last_grid_mouse = (gx, gy);
 
         if let Some(tab) = self.tabs.get(self.active_tab)
             && tab.terminal.is_alt_buffer
+            && !self.settings_open
         {
             let is_any = tab.terminal.mouse_mode == MouseMode::AnyMotion;
             let is_btn = tab.terminal.mouse_mode == MouseMode::ButtonMotion && self.is_mouse_down;
@@ -665,6 +966,25 @@ impl WindowState {
             self.dragging_scrollbar = false;
         }
 
+        // Modal settings dialog: presses inside go to its hitboxes, presses outside close it.
+        // Non-press events are ignored so the release after the opening click can't re-toggle.
+        if self.settings_open {
+            if button == MouseButton::Left && state == ElementState::Pressed {
+                if !self.settings_dialog_rect.contains(px, py) {
+                    self.settings_open = false;
+                } else if let Some(hit) = self
+                    .hitboxes
+                    .iter()
+                    .rev()
+                    .find(|h| h.rect.contains(px, py))
+                    .cloned()
+                {
+                    self.execute_hit_action(hit.action, py, event_loop);
+                }
+            }
+            return;
+        }
+
         if button == MouseButton::Left
             && state == ElementState::Pressed
             && let Some(hit) = self
@@ -685,7 +1005,7 @@ impl WindowState {
             return;
         }
 
-        let (cell_width, cell_height, _) = scaled_metrics(self.scale_factor);
+        let (cell_width, cell_height, _) = scaled_metrics(self.effective_scale());
         let gx = ((px - PADDING_X_LOGICAL * scale).max(0.0) / cell_width).floor() as u32;
         let gy = ((py - top_bar_h).max(0.0) / cell_height).floor() as u32;
         self.last_grid_mouse = (gx, gy);
@@ -712,47 +1032,52 @@ impl WindowState {
             HitAction::NewTab => {
                 self.spawn_new_tab();
             }
-            HitAction::ToggleAutoMarkdown => {
-                self.config.markdown.auto_preview = !self.config.markdown.auto_preview;
-                let auto = self.config.markdown.auto_preview;
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    for block in &mut tab.blocks {
-                        if block.markdown.is_some() {
-                            block.view_mode = if auto {
-                                BlockViewMode::Native
-                            } else {
-                                BlockViewMode::Raw
-                            };
-                        }
-                    }
+            HitAction::ToggleSettings => self.toggle_settings(),
+            HitAction::CloseSettings => self.settings_open = false,
+            HitAction::SelectSettingsCategory(category) => {
+                if self.settings_category != category {
+                    self.settings_category = category;
+                    self.settings_scroll = 0.0;
                 }
-                self.show_toast(if auto {
-                    "Auto Markdown preview enabled"
-                } else {
-                    "Auto Markdown preview disabled"
-                });
             }
-            HitAction::ToggleBloom => {
-                self.config.bloom.enabled = !self.config.bloom.enabled;
-                if self.config.bloom.enabled {
-                    let (tex, view) = Self::create_scene_texture(
-                        &self.device,
-                        self.surface_config.format,
-                        self.surface_config.width,
-                        self.surface_config.height,
-                    );
-                    self.main_scene_texture = tex;
-                    self.main_scene_view = view;
-                } else {
-                    self.main_scene_texture = None;
-                    self.main_scene_view = None;
+            HitAction::SettingsToggle(row) => match row {
+                SettingsRow::MarkdownAutoPreview => {
+                    let on = !self.config.markdown.auto_preview;
+                    self.set_markdown_auto_preview(on);
                 }
-                self.show_toast(if self.config.bloom.enabled {
-                    "Bloom glow enabled"
-                } else {
-                    "Bloom glow disabled"
-                });
+                SettingsRow::Bloom => {
+                    let on = !self.config.bloom.enabled;
+                    self.set_bloom_enabled(on);
+                }
+                SettingsRow::Transparency => {
+                    let on = !self.config.transparency.enabled;
+                    self.set_transparency_enabled(on);
+                }
+                _ => {}
+            },
+            HitAction::SetBloomIntensity(level) => {
+                let level = (level as usize).min(BLOOM_LEVELS.len() - 1);
+                self.config.bloom.intensity = BLOOM_LEVELS[level];
+                self.config.save();
+                self.show_toast(format!("Bloom intensity: {}", BLOOM_LEVEL_LABELS[level]));
             }
+            HitAction::SetTransparencyOpacity(level) => {
+                let level = (level as usize).min(TRANSPARENCY_LEVELS.len() - 1);
+                self.config.transparency.opacity = TRANSPARENCY_LEVELS[level];
+                self.config.save();
+                self.show_toast(format!(
+                    "Background opacity: {}%",
+                    (TRANSPARENCY_LEVELS[level] * 100.0).round() as i32
+                ));
+            }
+            HitAction::SettingsZoomStep(dir) => {
+                if dir < 0 {
+                    self.adjust_zoom(1.0 / ZOOM_STEP);
+                } else {
+                    self.adjust_zoom(ZOOM_STEP);
+                }
+            }
+            HitAction::SettingsZoomReset => self.reset_zoom(),
             HitAction::ClearActiveTab => {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                     tab.clear_blocks();
@@ -849,6 +1174,7 @@ impl WindowState {
         let scale = self.scale_factor.max(1.0) as f32;
         let auto_md = self.config.markdown.auto_preview;
 
+        let effective_scale = self.effective_scale();
         for tab in &mut self.tabs {
             tab.pump_events(
                 &self.device,
@@ -856,7 +1182,7 @@ impl WindowState {
                 self.surface_config.format,
                 sw,
                 sh,
-                self.scale_factor,
+                effective_scale,
                 auto_md,
             );
         }
@@ -877,7 +1203,7 @@ impl WindowState {
         let top_bar_h = TOP_BAR_HEIGHT_LOGICAL * scale;
         let pad_x = PADDING_X_LOGICAL * scale;
         let pad_y = PADDING_Y_LOGICAL * scale;
-        let (cell_width, cell_height, font_size) = scaled_metrics(self.scale_factor);
+        let (cell_width, cell_height, font_size) = scaled_metrics(self.effective_scale());
         let metrics = &self.font_atlas.metrics;
         let face = &self.face;
 
@@ -1231,6 +1557,14 @@ impl WindowState {
         // Top Bar (Tern-inspired dark tab strip)
         self.layout_top_bar(sw, sh, scale, &mut ov_rects, &mut ov_texts);
 
+        // Settings dialog (modal overlay: keep top-bar hitboxes, drop viewport ones)
+        if self.settings_open {
+            self.hitboxes.retain(|h| h.rect.y < top_bar_h);
+            self.layout_settings(sw, sh, scale, &mut ov_rects, &mut ov_texts);
+        } else {
+            self.settings_content_scissor = None;
+        }
+
         // Bottom-center toast notification (matching screenshot)
         if let Some(toast) = &self.toast {
             let metrics = &self.font_atlas.metrics;
@@ -1372,6 +1706,18 @@ impl WindowState {
                 self.overlay_text_renderer
                     .render(&self.font_atlas, &mut pass);
             }
+
+            // Settings dialog content, scissored to the dialog's content pane
+            if let Some((sx, sy, scw, sch)) = self.settings_content_scissor {
+                let w = scw.min(self.surface_config.width.saturating_sub(sx));
+                let h = sch.min(self.surface_config.height.saturating_sub(sy));
+                if w > 0 && h > 0 {
+                    pass.set_scissor_rect(sx, sy, w, h);
+                    self.settings_rect_renderer.render(&mut pass);
+                    self.settings_text_renderer
+                        .render(&self.font_atlas, &mut pass);
+                }
+            }
         }
 
         if self.config.bloom.enabled {
@@ -1469,6 +1815,48 @@ impl WindowState {
         let ctrl_y = (bar_h - ctrl_h) * 0.5;
         let mut right_x = sw - 12.0 * scale;
 
+        // Settings gear button (opens the settings dialog)
+        let gear_sz = 26.0 * scale;
+        let gear_y = (bar_h - gear_sz) * 0.5;
+        right_x -= gear_sz;
+        let gear_active = self.settings_open;
+        push_rounded_rect(
+            rects,
+            sw,
+            sh,
+            right_x,
+            gear_y,
+            gear_sz,
+            gear_sz,
+            gear_sz * 0.5,
+            1.0 * scale,
+            if gear_active {
+                Theme::BG_PILL_ACTIVE
+            } else {
+                Theme::BG_PILL
+            },
+            Theme::BORDER_PILL,
+        );
+        draw_icon_gear(
+            rects,
+            sw,
+            sh,
+            right_x + gear_sz * 0.5,
+            gear_y + gear_sz * 0.5,
+            14.0 * scale,
+            if gear_active {
+                Theme::FG_BRIGHT
+            } else {
+                Theme::FG_MUTED
+            },
+        );
+        self.hitboxes.push(UiHitbox {
+            rect: Rect::new(right_x, gear_y, gear_sz, gear_sz),
+            action: HitAction::ToggleSettings,
+        });
+
+        right_x -= 8.0 * scale;
+
         // Clear button
         let clear_label = "Clear";
         let clear_w = SDFTextRenderer::text_width(clear_label, ctrl_cw) + 18.0 * scale;
@@ -1505,138 +1893,6 @@ impl WindowState {
         self.hitboxes.push(UiHitbox {
             rect: Rect::new(right_x, ctrl_y, clear_w, ctrl_h),
             action: HitAction::ClearActiveTab,
-        });
-
-        right_x -= 8.0 * scale;
-
-        // Bloom toggle button
-        let bloom_label = "Bloom";
-        let bloom_w = SDFTextRenderer::text_width(bloom_label, ctrl_cw) + 28.0 * scale;
-        right_x -= bloom_w;
-        let bloom_on = self.config.bloom.enabled;
-        push_rounded_rect(
-            rects,
-            sw,
-            sh,
-            right_x,
-            ctrl_y,
-            bloom_w,
-            ctrl_h,
-            6.0 * scale,
-            1.0 * scale,
-            if bloom_on {
-                Theme::ACCENT_CYAN.with_alpha(32)
-            } else {
-                Theme::BG_PILL
-            },
-            if bloom_on {
-                Theme::ACCENT_CYAN.with_alpha(150)
-            } else {
-                Theme::BORDER_PILL
-            },
-        );
-        draw_icon_sparkle(
-            rects,
-            sw,
-            sh,
-            right_x + 11.0 * scale,
-            ctrl_y + ctrl_h * 0.5,
-            9.0 * scale,
-            if bloom_on {
-                Theme::ACCENT_CYAN_BRIGHT
-            } else {
-                Theme::FG_MUTED
-            },
-        );
-        SDFTextRenderer::layout_text_styled(
-            metrics,
-            face,
-            bloom_label,
-            right_x + 20.0 * scale,
-            ctrl_y + (ctrl_h - ctrl_font * 1.25) * 0.5,
-            ctrl_cw,
-            ctrl_font * 1.25,
-            ctrl_font,
-            sw,
-            sh,
-            if bloom_on {
-                Theme::FG_BRIGHT.to_linear_f32()
-            } else {
-                Theme::FG_MUTED.to_linear_f32()
-            },
-            0.0,
-            false,
-            texts,
-        );
-        self.hitboxes.push(UiHitbox {
-            rect: Rect::new(right_x, ctrl_y, bloom_w, ctrl_h),
-            action: HitAction::ToggleBloom,
-        });
-
-        right_x -= 8.0 * scale;
-
-        // Markdown auto-preview toggle pill
-        let md_label = "MD";
-        let md_w = SDFTextRenderer::text_width(md_label, ctrl_cw) + 28.0 * scale;
-        right_x -= md_w;
-        let md_on = self.config.markdown.auto_preview;
-        push_rounded_rect(
-            rects,
-            sw,
-            sh,
-            right_x,
-            ctrl_y,
-            md_w,
-            ctrl_h,
-            6.0 * scale,
-            1.0 * scale,
-            if md_on {
-                Theme::ACCENT_CYAN.with_alpha(32)
-            } else {
-                Theme::BG_PILL
-            },
-            if md_on {
-                Theme::ACCENT_CYAN.with_alpha(150)
-            } else {
-                Theme::BORDER_PILL
-            },
-        );
-        draw_icon_file(
-            rects,
-            sw,
-            sh,
-            right_x + 11.0 * scale,
-            ctrl_y + ctrl_h * 0.5,
-            9.0 * scale,
-            if md_on {
-                Theme::ACCENT_CYAN_BRIGHT
-            } else {
-                Theme::FG_MUTED
-            },
-        );
-        SDFTextRenderer::layout_text_styled(
-            metrics,
-            face,
-            md_label,
-            right_x + 20.0 * scale,
-            ctrl_y + (ctrl_h - ctrl_font * 1.25) * 0.5,
-            ctrl_cw,
-            ctrl_font * 1.25,
-            ctrl_font,
-            sw,
-            sh,
-            if md_on {
-                Theme::FG_BRIGHT.to_linear_f32()
-            } else {
-                Theme::FG_MUTED.to_linear_f32()
-            },
-            if md_on { 0.6 } else { 0.0 },
-            false,
-            texts,
-        );
-        self.hitboxes.push(UiHitbox {
-            rect: Rect::new(right_x, ctrl_y, md_w, ctrl_h),
-            action: HitAction::ToggleAutoMarkdown,
         });
 
         // Tabs on left up to `right_x - 38*scale`
@@ -1783,6 +2039,921 @@ impl WindowState {
             });
         }
     }
+
+    fn layout_settings(
+        &mut self,
+        sw: f32,
+        sh: f32,
+        scale: f32,
+        rects: &mut Vec<UiRectVertex>,
+        texts: &mut Vec<TextVertex>,
+    ) {
+        let metrics = &self.font_atlas.metrics;
+        let face = &self.face;
+        let bar_h = TOP_BAR_HEIGHT_LOGICAL * scale;
+
+        // Dim scrim behind the dialog
+        push_rect(rects, sw, sh, 0.0, 0.0, sw, sh, Rgba::rgba(0, 0, 0, 110));
+
+        // Dialog frame
+        let w = (SETTINGS_WIDTH_LOGICAL * scale)
+            .min(sw - 32.0 * scale)
+            .max(320.0 * scale);
+        let h = (SETTINGS_HEIGHT_LOGICAL * scale)
+            .min(sh - bar_h - 24.0 * scale)
+            .max(240.0 * scale);
+        let dx = (sw - w) * 0.5;
+        let dy = bar_h + (sh - bar_h - h) * 0.5;
+        push_rounded_rect(
+            rects,
+            sw,
+            sh,
+            dx,
+            dy,
+            w,
+            h,
+            10.0 * scale,
+            1.0 * scale,
+            Theme::BG_WINDOW,
+            Theme::BORDER_TAB_ACTIVE,
+        );
+        self.settings_dialog_rect = Rect::new(dx, dy, w, h);
+
+        let sidebar_w = SETTINGS_SIDEBAR_W_LOGICAL * scale;
+
+        // Sidebar header: accent badge + title
+        let badge_sz = 24.0 * scale;
+        let badge_x = dx + 16.0 * scale;
+        let badge_y = dy + 14.0 * scale;
+        push_rounded_rect(
+            rects,
+            sw,
+            sh,
+            badge_x,
+            badge_y,
+            badge_sz,
+            badge_sz,
+            badge_sz * 0.5,
+            1.0 * scale,
+            Theme::ACCENT_CYAN.with_alpha(30),
+            Theme::ACCENT_CYAN.with_alpha(150),
+        );
+        draw_icon_gear(
+            rects,
+            sw,
+            sh,
+            badge_x + badge_sz * 0.5,
+            badge_y + badge_sz * 0.5,
+            13.0 * scale,
+            Theme::ACCENT_CYAN_BRIGHT,
+        );
+        let head_font = 13.0 * scale;
+        let head_cw = SDFTextRenderer::char_advance(metrics, head_font);
+        SDFTextRenderer::layout_text_styled(
+            metrics,
+            face,
+            "Settings",
+            badge_x + badge_sz + 9.0 * scale,
+            badge_y + (badge_sz - head_font * 1.25) * 0.5,
+            head_cw,
+            head_font * 1.25,
+            head_font,
+            sw,
+            sh,
+            Theme::FG_BRIGHT.to_linear_f32(),
+            0.5,
+            false,
+            texts,
+        );
+
+        // Search box
+        let search_x = dx + 16.0 * scale;
+        let search_y = dy + 52.0 * scale;
+        let search_w = sidebar_w - 32.0 * scale;
+        let search_h = 28.0 * scale;
+        push_rounded_rect(
+            rects,
+            sw,
+            sh,
+            search_x,
+            search_y,
+            search_w,
+            search_h,
+            search_h * 0.5,
+            1.0 * scale,
+            Theme::BG_PILL,
+            Theme::BORDER_PILL,
+        );
+        draw_icon_search(
+            rects,
+            sw,
+            sh,
+            search_x + 14.0 * scale,
+            search_y + search_h * 0.5,
+            11.0 * scale,
+            Theme::FG_MUTED,
+        );
+        let s_font = 11.5 * scale;
+        let s_cw = SDFTextRenderer::char_advance(metrics, s_font);
+        let query = self.settings_search.trim().to_lowercase();
+        let (label_src, label_color) = if query.is_empty() {
+            ("Search settings", Theme::FG_DIM)
+        } else {
+            (self.settings_search.as_str(), Theme::FG_BRIGHT)
+        };
+        let max_label_chars = (((search_w - 30.0 * scale) / s_cw).floor() as usize).max(1);
+        let label = if label_src.chars().count() > max_label_chars {
+            let mut s: String = label_src.chars().take(max_label_chars - 1).collect();
+            s.push('…');
+            s
+        } else {
+            label_src.to_string()
+        };
+        SDFTextRenderer::layout_text_styled(
+            metrics,
+            face,
+            &label,
+            search_x + 24.0 * scale,
+            search_y + (search_h - s_font * 1.25) * 0.5,
+            s_cw,
+            s_font * 1.25,
+            s_font,
+            sw,
+            sh,
+            label_color.to_linear_f32(),
+            0.0,
+            false,
+            texts,
+        );
+
+        // Category list
+        let group_font = 10.5 * scale;
+        let mut cy = search_y + search_h + 16.0 * scale;
+        SDFTextRenderer::layout_text_styled(
+            metrics,
+            face,
+            "App",
+            dx + 20.0 * scale,
+            cy,
+            SDFTextRenderer::char_advance(metrics, group_font),
+            group_font * 1.25,
+            group_font,
+            sw,
+            sh,
+            Theme::FG_DIM.to_linear_f32(),
+            0.0,
+            false,
+            texts,
+        );
+        cy += 22.0 * scale;
+
+        let cat_font = 12.0 * scale;
+        let cat_cw = SDFTextRenderer::char_advance(metrics, cat_font);
+        let item_h = 28.0 * scale;
+        let item_x = dx + 12.0 * scale;
+        let item_w = sidebar_w - 24.0 * scale;
+        for cat in SettingsCategory::ALL {
+            let is_sel = cat == self.settings_category && query.is_empty();
+            if is_sel {
+                push_rounded_rect(
+                    rects,
+                    sw,
+                    sh,
+                    item_x,
+                    cy,
+                    item_w,
+                    item_h,
+                    7.0 * scale,
+                    0.0,
+                    Theme::BG_PILL_ACTIVE,
+                    Rgba::TRANSPARENT,
+                );
+            }
+            let icon_color = if is_sel {
+                Theme::FG_BRIGHT
+            } else {
+                Theme::FG_MUTED
+            };
+            match cat {
+                SettingsCategory::General => draw_icon_gear(
+                    rects,
+                    sw,
+                    sh,
+                    item_x + 15.0 * scale,
+                    cy + item_h * 0.5,
+                    11.0 * scale,
+                    icon_color,
+                ),
+                SettingsCategory::Appearance => draw_icon_sparkle(
+                    rects,
+                    sw,
+                    sh,
+                    item_x + 15.0 * scale,
+                    cy + item_h * 0.5,
+                    11.0 * scale,
+                    icon_color,
+                ),
+                SettingsCategory::Terminal => draw_icon_terminal(
+                    rects,
+                    sw,
+                    sh,
+                    item_x + 15.0 * scale,
+                    cy + item_h * 0.5,
+                    11.0 * scale,
+                    icon_color,
+                ),
+            }
+            SDFTextRenderer::layout_text_styled(
+                metrics,
+                face,
+                cat.title(),
+                item_x + 30.0 * scale,
+                cy + (item_h - cat_font * 1.25) * 0.5,
+                cat_cw,
+                cat_font * 1.25,
+                cat_font,
+                sw,
+                sh,
+                if is_sel {
+                    Theme::FG_BRIGHT.to_linear_f32()
+                } else {
+                    Theme::FG_MUTED.to_linear_f32()
+                },
+                if is_sel { 0.4 } else { 0.0 },
+                false,
+                texts,
+            );
+            self.hitboxes.push(UiHitbox {
+                rect: Rect::new(item_x, cy, item_w, item_h),
+                action: HitAction::SelectSettingsCategory(cat),
+            });
+            cy += item_h + 4.0 * scale;
+        }
+
+        // Version footer
+        let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let ver_font = 10.0 * scale;
+        SDFTextRenderer::layout_text_styled(
+            metrics,
+            face,
+            &ver,
+            dx + 16.0 * scale,
+            dy + h - 24.0 * scale,
+            SDFTextRenderer::char_advance(metrics, ver_font),
+            ver_font * 1.25,
+            ver_font,
+            sw,
+            sh,
+            Theme::FG_DIM.to_linear_f32(),
+            0.0,
+            false,
+            texts,
+        );
+
+        // Sidebar divider
+        push_rect(
+            rects,
+            sw,
+            sh,
+            dx + sidebar_w,
+            dy,
+            1.0 * scale,
+            h,
+            Theme::BORDER_SUBTLE,
+        );
+
+        // Content header + close button
+        let content_x = dx + sidebar_w + 22.0 * scale;
+        let content_w = dx + w - 22.0 * scale - content_x;
+        let pane_title_font = 16.0 * scale;
+        let pane_title_cw = SDFTextRenderer::char_advance(metrics, pane_title_font);
+        let heading = if query.is_empty() {
+            self.settings_category.title()
+        } else {
+            "Search"
+        };
+        SDFTextRenderer::layout_text_styled(
+            metrics,
+            face,
+            heading,
+            content_x,
+            dy + 18.0 * scale,
+            pane_title_cw,
+            pane_title_font * 1.25,
+            pane_title_font,
+            sw,
+            sh,
+            Theme::FG_BRIGHT.to_linear_f32(),
+            0.5,
+            false,
+            texts,
+        );
+
+        let close_sz = 26.0 * scale;
+        let close_x = dx + w - close_sz - 14.0 * scale;
+        let close_y = dy + 14.0 * scale;
+        draw_icon_close(
+            rects,
+            sw,
+            sh,
+            close_x + close_sz * 0.5,
+            close_y + close_sz * 0.5,
+            10.0 * scale,
+            Theme::FG_MUTED,
+        );
+        self.hitboxes.push(UiHitbox {
+            rect: Rect::new(close_x, close_y, close_sz, close_sz),
+            action: HitAction::CloseSettings,
+        });
+
+        // Content pane (rows render into a scissored pass so scrolling clips cleanly)
+        let pane_x = content_x;
+        let pane_y = dy + 52.0 * scale;
+        let pane_w = content_w;
+        let pane_h = (dy + h - 16.0 * scale - pane_y).max(1.0);
+        self.settings_viewport_h = pane_h;
+        let pane = Rect::new(pane_x, pane_y, pane_w, pane_h);
+
+        let sx = (pane_x.floor() as u32).min(self.surface_config.width);
+        let sy = (pane_y.floor() as u32).min(self.surface_config.height);
+        let scw = (pane_w.ceil() as u32).min(self.surface_config.width - sx);
+        let sch = (pane_h.ceil() as u32).min(self.surface_config.height - sy);
+        self.settings_content_scissor = if scw > 0 && sch > 0 {
+            Some((sx, sy, scw, sch))
+        } else {
+            None
+        };
+
+        // Rows
+        let row_h = SETTINGS_ROW_H_LOGICAL * scale;
+        let row_title_font = 12.5 * scale;
+        let row_title_cw = SDFTextRenderer::char_advance(metrics, row_title_font);
+        let desc_font = 10.5 * scale;
+        let desc_cw = SDFTextRenderer::char_advance(metrics, desc_font);
+        let pad_x = 14.0 * scale;
+        let ctrl_reserve = 190.0 * scale;
+
+        let cats: &[SettingsCategory] = if query.is_empty() {
+            &[self.settings_category]
+        } else {
+            &SettingsCategory::ALL
+        };
+
+        let mut y = pane_y - self.settings_scroll;
+        for &cat in cats {
+            let specs = category_rows(cat);
+            let mut i = 0;
+            while i < specs.len() {
+                let section = specs[i].section;
+                let mut j = i;
+                while j < specs.len() && specs[j].section == section {
+                    j += 1;
+                }
+                let group = &specs[i..j];
+                i = j;
+                let rows: Vec<&SettingsRowSpec> = group
+                    .iter()
+                    .filter(|s| {
+                        query.is_empty()
+                            || s.title.to_lowercase().contains(&query)
+                            || s.desc.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+
+                SDFTextRenderer::layout_text_styled(
+                    metrics,
+                    face,
+                    section,
+                    pane_x,
+                    y,
+                    row_title_cw,
+                    row_title_font * 1.25,
+                    row_title_font,
+                    sw,
+                    sh,
+                    Theme::FG_BRIGHT.to_linear_f32(),
+                    0.5,
+                    false,
+                    texts,
+                );
+                y += 24.0 * scale;
+
+                let card_h = rows.len() as f32 * row_h;
+                push_rounded_rect(
+                    rects,
+                    sw,
+                    sh,
+                    pane_x,
+                    y,
+                    pane_w,
+                    card_h,
+                    8.0 * scale,
+                    1.0 * scale,
+                    Theme::BG_TAB_HOVER,
+                    Theme::BORDER_SUBTLE,
+                );
+
+                for (ri, spec) in rows.iter().enumerate() {
+                    let ry = y + ri as f32 * row_h;
+                    if ri > 0 {
+                        push_rect(
+                            rects,
+                            sw,
+                            sh,
+                            pane_x + 12.0 * scale,
+                            ry,
+                            pane_w - 24.0 * scale,
+                            1.0 * scale,
+                            Theme::BORDER_SUBTLE,
+                        );
+                    }
+                    SDFTextRenderer::layout_text_styled(
+                        metrics,
+                        face,
+                        spec.title,
+                        pane_x + pad_x,
+                        ry + 10.0 * scale,
+                        row_title_cw,
+                        row_title_font * 1.25,
+                        row_title_font,
+                        sw,
+                        sh,
+                        Theme::FG_PRIMARY.to_linear_f32(),
+                        0.0,
+                        false,
+                        texts,
+                    );
+                    let desc =
+                        truncate_to_width(spec.desc, pane_w - pad_x * 2.0 - ctrl_reserve, desc_cw);
+                    SDFTextRenderer::layout_text_styled(
+                        metrics,
+                        face,
+                        &desc,
+                        pane_x + pad_x,
+                        ry + 29.0 * scale,
+                        desc_cw,
+                        desc_font * 1.25,
+                        desc_font,
+                        sw,
+                        sh,
+                        Theme::FG_MUTED.to_linear_f32(),
+                        0.0,
+                        false,
+                        texts,
+                    );
+                    render_settings_control(
+                        rects,
+                        texts,
+                        metrics,
+                        face,
+                        &mut self.hitboxes,
+                        spec.row,
+                        pane_x + pane_w - pad_x,
+                        ry + row_h * 0.5,
+                        scale,
+                        sw,
+                        sh,
+                        pane,
+                        self.config.markdown.auto_preview,
+                        self.config.bloom.enabled,
+                        self.config.bloom.intensity,
+                        self.config.transparency.enabled,
+                        self.config.transparency.opacity,
+                        self.font_scale,
+                    );
+                }
+                y += card_h + 16.0 * scale;
+            }
+            if !query.is_empty() {
+                y += 4.0 * scale;
+            }
+        }
+
+        self.settings_content_h = ((y + self.settings_scroll) - pane_y).max(0.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settings_control(
+    rects: &mut Vec<UiRectVertex>,
+    texts: &mut Vec<TextVertex>,
+    metrics: &crate::text::FontMetrics,
+    face: &ttf_parser::Face,
+    hitboxes: &mut Vec<UiHitbox>,
+    row: SettingsRow,
+    right_x: f32,
+    center_y: f32,
+    scale: f32,
+    sw: f32,
+    sh: f32,
+    pane: Rect,
+    auto_markdown: bool,
+    bloom_enabled: bool,
+    bloom_intensity: f32,
+    transparency_enabled: bool,
+    transparency_opacity: f32,
+    font_scale: f32,
+) {
+    match row {
+        SettingsRow::MarkdownAutoPreview => {
+            let r = push_toggle(rects, sw, sh, right_x, center_y, scale, auto_markdown);
+            if let Some(r) = intersect_rect(r, pane) {
+                hitboxes.push(UiHitbox {
+                    rect: r,
+                    action: HitAction::SettingsToggle(SettingsRow::MarkdownAutoPreview),
+                });
+            }
+        }
+        SettingsRow::Bloom => {
+            let r = push_toggle(rects, sw, sh, right_x, center_y, scale, bloom_enabled);
+            if let Some(r) = intersect_rect(r, pane) {
+                hitboxes.push(UiHitbox {
+                    rect: r,
+                    action: HitAction::SettingsToggle(SettingsRow::Bloom),
+                });
+            }
+        }
+        SettingsRow::Transparency => {
+            let r = push_toggle(
+                rects,
+                sw,
+                sh,
+                right_x,
+                center_y,
+                scale,
+                transparency_enabled,
+            );
+            if let Some(r) = intersect_rect(r, pane) {
+                hitboxes.push(UiHitbox {
+                    rect: r,
+                    action: HitAction::SettingsToggle(SettingsRow::Transparency),
+                });
+            }
+        }
+        SettingsRow::BloomIntensity(_) => {
+            let active = nearest_index(&BLOOM_LEVELS, bloom_intensity);
+            let segs = push_segmented(
+                rects,
+                texts,
+                metrics,
+                face,
+                sw,
+                sh,
+                right_x,
+                center_y,
+                scale,
+                &BLOOM_LEVEL_LABELS,
+                active,
+            );
+            for (i, seg) in segs.into_iter().enumerate() {
+                if let Some(r) = intersect_rect(seg, pane) {
+                    hitboxes.push(UiHitbox {
+                        rect: r,
+                        action: HitAction::SetBloomIntensity(i as u8),
+                    });
+                }
+            }
+        }
+        SettingsRow::TransparencyOpacity(_) => {
+            let labels: Vec<String> = TRANSPARENCY_LEVELS
+                .iter()
+                .map(|v| format!("{}%", (*v * 100.0).round() as i32))
+                .collect();
+            let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            let active = nearest_index(&TRANSPARENCY_LEVELS, transparency_opacity);
+            let segs = push_segmented(
+                rects,
+                texts,
+                metrics,
+                face,
+                sw,
+                sh,
+                right_x,
+                center_y,
+                scale,
+                &label_refs,
+                active,
+            );
+            for (i, seg) in segs.into_iter().enumerate() {
+                if let Some(r) = intersect_rect(seg, pane) {
+                    hitboxes.push(UiHitbox {
+                        rect: r,
+                        action: HitAction::SetTransparencyOpacity(i as u8),
+                    });
+                }
+            }
+        }
+        SettingsRow::Zoom => {
+            let font = 12.0 * scale;
+            let cw = SDFTextRenderer::char_advance(metrics, font);
+            let btn = 26.0 * scale;
+            let pct_w = 56.0 * scale;
+            let gap = 5.0 * scale;
+            let total = btn + gap + pct_w + gap + btn;
+            let x0 = right_x - total;
+            let y0 = center_y - btn * 0.5;
+
+            push_rounded_rect(
+                rects,
+                sw,
+                sh,
+                x0,
+                y0,
+                btn,
+                btn,
+                6.0 * scale,
+                1.0 * scale,
+                Theme::BG_PILL,
+                Theme::BORDER_PILL,
+            );
+            SDFTextRenderer::layout_text_styled(
+                metrics,
+                face,
+                "-",
+                x0 + btn * 0.5 - cw * 0.5,
+                y0 + (btn - font * 1.25) * 0.5,
+                cw,
+                font * 1.25,
+                font,
+                sw,
+                sh,
+                Theme::FG_BRIGHT.to_linear_f32(),
+                0.0,
+                false,
+                texts,
+            );
+
+            let pct_x = x0 + btn + gap;
+            let pct = format!("{}%", (font_scale * 100.0).round() as i64);
+            let pct_text_w = SDFTextRenderer::text_width(&pct, cw);
+            push_rounded_rect(
+                rects,
+                sw,
+                sh,
+                pct_x,
+                y0,
+                pct_w,
+                btn,
+                6.0 * scale,
+                1.0 * scale,
+                Theme::BG_PILL_ACTIVE,
+                Theme::BORDER_PILL,
+            );
+            SDFTextRenderer::layout_text_styled(
+                metrics,
+                face,
+                &pct,
+                pct_x + (pct_w - pct_text_w) * 0.5,
+                y0 + (btn - font * 1.25) * 0.5,
+                cw,
+                font * 1.25,
+                font,
+                sw,
+                sh,
+                Theme::FG_BRIGHT.to_linear_f32(),
+                0.4,
+                false,
+                texts,
+            );
+
+            let plus_x = pct_x + pct_w + gap;
+            push_rounded_rect(
+                rects,
+                sw,
+                sh,
+                plus_x,
+                y0,
+                btn,
+                btn,
+                6.0 * scale,
+                1.0 * scale,
+                Theme::BG_PILL,
+                Theme::BORDER_PILL,
+            );
+            SDFTextRenderer::layout_text_styled(
+                metrics,
+                face,
+                "+",
+                plus_x + btn * 0.5 - cw * 0.5,
+                y0 + (btn - font * 1.25) * 0.5,
+                cw,
+                font * 1.25,
+                font,
+                sw,
+                sh,
+                Theme::FG_BRIGHT.to_linear_f32(),
+                0.0,
+                false,
+                texts,
+            );
+
+            if let Some(r) = intersect_rect(Rect::new(x0, y0, btn, btn), pane) {
+                hitboxes.push(UiHitbox {
+                    rect: r,
+                    action: HitAction::SettingsZoomStep(-1),
+                });
+            }
+            if let Some(r) = intersect_rect(Rect::new(pct_x, y0, pct_w, btn), pane) {
+                hitboxes.push(UiHitbox {
+                    rect: r,
+                    action: HitAction::SettingsZoomReset,
+                });
+            }
+            if let Some(r) = intersect_rect(Rect::new(plus_x, y0, btn, btn), pane) {
+                hitboxes.push(UiHitbox {
+                    rect: r,
+                    action: HitAction::SettingsZoomStep(1),
+                });
+            }
+        }
+    }
+}
+
+fn truncate_to_width(text: &str, max_w: f32, char_w: f32) -> String {
+    if char_w <= 0.0 {
+        return text.to_string();
+    }
+    let max_chars = ((max_w / char_w).floor() as usize).max(0);
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 1 {
+        return String::new();
+    }
+    let mut s: String = text.chars().take(max_chars - 1).collect();
+    s.push('…');
+    s
+}
+
+fn nearest_index(levels: &[f32], value: f32) -> usize {
+    let mut best = 0;
+    let mut best_dist = f32::INFINITY;
+    for (i, &level) in levels.iter().enumerate() {
+        let d = (level - value).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = i;
+        }
+    }
+    best
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.w).min(b.x + b.w);
+    let bottom = (a.y + a.h).min(b.y + b.h);
+    if right > x && bottom > y {
+        Some(Rect::new(x, y, right - x, bottom - y))
+    } else {
+        None
+    }
+}
+
+fn push_toggle(
+    rects: &mut Vec<UiRectVertex>,
+    sw: f32,
+    sh: f32,
+    right_x: f32,
+    center_y: f32,
+    scale: f32,
+    on: bool,
+) -> Rect {
+    let tw = 34.0 * scale;
+    let th = 19.0 * scale;
+    let x = right_x - tw;
+    let y = center_y - th * 0.5;
+    push_rounded_rect(
+        rects,
+        sw,
+        sh,
+        x,
+        y,
+        tw,
+        th,
+        th * 0.5,
+        if on { 0.0 } else { 1.0 * scale },
+        if on {
+            Theme::ACCENT_CYAN
+        } else {
+            Theme::BG_PILL_ACTIVE
+        },
+        if on {
+            Rgba::TRANSPARENT
+        } else {
+            Theme::BORDER_PILL
+        },
+    );
+    let d = 13.0 * scale;
+    let kx = if on {
+        x + tw - d - 3.0 * scale
+    } else {
+        x + 3.0 * scale
+    };
+    let ky = y + (th - d) * 0.5;
+    push_rounded_rect(
+        rects,
+        sw,
+        sh,
+        kx,
+        ky,
+        d,
+        d,
+        d * 0.5,
+        0.0,
+        Rgba::WHITE,
+        Rgba::TRANSPARENT,
+    );
+    Rect::new(x, y, tw, th)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_segmented(
+    rects: &mut Vec<UiRectVertex>,
+    texts: &mut Vec<TextVertex>,
+    metrics: &crate::text::FontMetrics,
+    face: &ttf_parser::Face,
+    sw: f32,
+    sh: f32,
+    right_x: f32,
+    center_y: f32,
+    scale: f32,
+    labels: &[&str],
+    active: usize,
+) -> Vec<Rect> {
+    let seg_h = 24.0 * scale;
+    let font = 11.0 * scale;
+    let cw = SDFTextRenderer::char_advance(metrics, font);
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|l| SDFTextRenderer::text_width(l, cw) + 14.0 * scale)
+        .collect();
+    let total: f32 =
+        widths.iter().sum::<f32>() + 4.0 * scale * (labels.len().saturating_sub(1) as f32);
+    let x0 = right_x - total;
+    let y0 = center_y - seg_h * 0.5;
+    push_rounded_rect(
+        rects,
+        sw,
+        sh,
+        x0,
+        y0,
+        total,
+        seg_h,
+        7.0 * scale,
+        1.0 * scale,
+        Theme::BG_PILL,
+        Theme::BORDER_PILL,
+    );
+    let mut segs = Vec::with_capacity(labels.len());
+    let mut x = x0 + 2.0 * scale;
+    for (i, seg_label) in labels.iter().enumerate() {
+        let w = widths[i];
+        let is_active = i == active;
+        if is_active {
+            push_rounded_rect(
+                rects,
+                sw,
+                sh,
+                x,
+                y0 + 2.0 * scale,
+                w,
+                seg_h - 4.0 * scale,
+                5.5 * scale,
+                0.0,
+                Theme::BG_PILL_ACTIVE,
+                Rgba::TRANSPARENT,
+            );
+        }
+        let text_w = SDFTextRenderer::text_width(seg_label, cw);
+        SDFTextRenderer::layout_text_styled(
+            metrics,
+            face,
+            seg_label,
+            x + (w - text_w) * 0.5,
+            y0 + (seg_h - font * 1.25) * 0.5,
+            cw,
+            font * 1.25,
+            font,
+            sw,
+            sh,
+            if is_active {
+                Theme::FG_BRIGHT.to_linear_f32()
+            } else {
+                Theme::FG_MUTED.to_linear_f32()
+            },
+            if is_active { 0.4 } else { 0.0 },
+            false,
+            texts,
+        );
+        segs.push(Rect::new(x, y0, w, seg_h));
+        x += w + 4.0 * scale;
+    }
+    segs
 }
 
 fn measure_block_body(

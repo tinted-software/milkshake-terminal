@@ -564,3 +564,117 @@ pub fn draw_icon_sparkle(
         Rgba::TRANSPARENT,
     );
 }
+
+pub fn draw_icon_gear(
+    out: &mut Vec<UiRectVertex>,
+    sw: f32,
+    sh: f32,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Rgba,
+) {
+    let r = size * 0.30;
+    let bw = (size * 0.12).max(1.1);
+    // Ring
+    push_rounded_rect(
+        out,
+        sw,
+        sh,
+        cx - r,
+        cy - r,
+        r * 2.0,
+        r * 2.0,
+        r,
+        bw,
+        Rgba::TRANSPARENT,
+        color,
+    );
+    // Hub
+    let hub = size * 0.16;
+    push_rounded_rect(
+        out,
+        sw,
+        sh,
+        cx - hub * 0.5,
+        cy - hub * 0.5,
+        hub,
+        hub,
+        hub * 0.5,
+        0.0,
+        color,
+        Rgba::TRANSPARENT,
+    );
+    // Eight teeth around the ring
+    let t = size * 0.16;
+    let d = r + t * 0.35;
+    for i in 0..8 {
+        let ang = i as f32 * std::f32::consts::FRAC_PI_4;
+        let tx = cx + ang.cos() * d;
+        let ty = cy + ang.sin() * d;
+        push_rounded_rect(
+            out,
+            sw,
+            sh,
+            tx - t * 0.5,
+            ty - t * 0.5,
+            t,
+            t,
+            t * 0.3,
+            0.0,
+            color,
+            Rgba::TRANSPARENT,
+        );
+    }
+}
+
+pub fn draw_icon_search(
+    out: &mut Vec<UiRectVertex>,
+    sw: f32,
+    sh: f32,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Rgba,
+) {
+    let r = size * 0.32;
+    let bw = (size * 0.13).max(1.1);
+    let ccx = cx - size * 0.07;
+    let ccy = cy - size * 0.07;
+    push_rounded_rect(
+        out,
+        sw,
+        sh,
+        ccx - r,
+        ccy - r,
+        r * 2.0,
+        r * 2.0,
+        r,
+        bw,
+        Rgba::TRANSPARENT,
+        color,
+    );
+    // Diagonal handle
+    let dot = (size * 0.13).max(1.2);
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    let start = r * 0.95;
+    let step = r * 0.55;
+    for i in 0..3 {
+        let d = start + i as f32 * step;
+        let px = ccx + d * diag;
+        let py = ccy + d * diag;
+        push_rounded_rect(
+            out,
+            sw,
+            sh,
+            px - dot * 0.5,
+            py - dot * 0.5,
+            dot,
+            dot,
+            dot * 0.5,
+            0.0,
+            color,
+            Rgba::TRANSPARENT,
+        );
+    }
+}

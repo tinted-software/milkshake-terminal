@@ -135,6 +135,18 @@ impl Config {
         Self::default()
     }
 
+    pub fn save(&self) {
+        let Some(path) = Self::get_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && fs::create_dir_all(parent).is_ok()
+            && let Ok(serialized) = toml::to_string(self)
+        {
+            let _ = fs::write(path, serialized);
+        }
+    }
+
     pub fn config_dir() -> Option<PathBuf> {
         ProjectDirs::from("com", "milkshake-terminal", "milkshake-terminal")
             .map(|dirs| dirs.config_dir().to_path_buf())
